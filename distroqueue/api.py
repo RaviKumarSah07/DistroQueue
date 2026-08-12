@@ -13,9 +13,11 @@ which is exactly the right tool for wrapping a sync library in an async app.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from distroqueue import broker, config
@@ -23,6 +25,7 @@ from distroqueue.models import Job
 
 app = FastAPI(title="DistroQueue", description="A mini-Celery-style job scheduler.")
 _redis = broker.get_redis(config.REDIS_URL)
+_DASHBOARD_FILE = Path(__file__).resolve().parent.parent / "dashboard" / "index.html"
 
 
 class SubmitJobRequest(BaseModel):
@@ -75,3 +78,10 @@ def stats(queue: str = config.DEFAULT_QUEUE) -> dict[str, int]:
 @app.get("/workers")
 def workers() -> list[str]:
     return broker.active_worker_ids(_redis)
+
+
+@app.get("/dashboard")
+def dashboard() -> FileResponse:
+    # Served from this same app, not opened as a bare file, so its fetch()
+    # calls to /stats and /workers are same-origin — no CORS to configure.
+    return FileResponse(_DASHBOARD_FILE)

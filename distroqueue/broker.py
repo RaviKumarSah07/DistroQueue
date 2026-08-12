@@ -135,6 +135,10 @@ def _idempotency_key(key: str) -> str:
     return f"idempotency:{key}"
 
 
+def _stats_key(name: str) -> str:
+    return f"stats:{name}"
+
+
 def get_redis(redis_url: str, socket_timeout: float | None = None) -> Redis:
     """`socket_timeout` is the client's own read-timeout on the TCP socket —
     NOT the same thing as the `timeout` argument to a blocking command like
@@ -267,6 +271,8 @@ def ack_success(r: Redis, job: Job, result: Any) -> bool:
             "held, job was already reassigned",
             job.id, job.worker_id,
         )
+    else:
+        r.incr(_stats_key("succeeded"))
     return ok
 
 
@@ -323,12 +329,14 @@ def ack_failure(r: Redis, job: Job, error: str) -> bool:
 
     if dead:
         r.lpush(_dlq_key(outcome_job.queue), outcome_job.id)
+        r.incr(_stats_key("dead"))
         log.warning(
             "job=%s exhausted %d/%d attempts, moved to DLQ: %s",
             outcome_job.id, outcome_job.attempts, outcome_job.max_attempts, error,
         )
     else:
         r.zadd(_delayed_key(outcome_job.queue), {outcome_job.id: outcome_job.available_at})
+        r.incr(_stats_key("retried"))
         log.info(
             "job=%s attempt %d/%d failed, retrying in %.2fs: %s",
             outcome_job.id, outcome_job.attempts, outcome_job.max_attempts,
@@ -414,17 +422,20 @@ def reap_orphaned_jobs(r: Redis) -> list[str]:
                 continue  # already resolved by someone else; just tidy up
 
             outcome_job, dead = _resolve_failure_outcome(
-                job, f"worker '{job.worker_id}' went silent (lock lapsed) — job orphaned"
+                job, f"worker '{job.worker_id}' went silent (lock lapsed) - job orphaned"
             )
             save_job(r, outcome_job)
+            r.incr(_stats_key("orphaned"))
             if dead:
                 r.lpush(_dlq_key(outcome_job.queue), outcome_job.id)
+                r.incr(_stats_key("dead"))
                 log.warning(
                     "job=%s orphaned by worker=%s, exhausted %d/%d attempts, moved to DLQ",
                     job_id, job.worker_id, outcome_job.attempts, outcome_job.max_attempts,
                 )
             else:
                 r.zadd(_delayed_key(outcome_job.queue), {outcome_job.id: outcome_job.available_at})
+                r.incr(_stats_key("retried"))
                 log.warning(
                     "job=%s orphaned by worker=%s (attempt %d/%d), rescheduled in %.2fs",
                     job_id, job.worker_id, outcome_job.attempts, outcome_job.max_attempts,
@@ -446,9 +457,23 @@ def dlq_depth(r: Redis, queue: str) -> int:
     return r.llen(_dlq_key(queue))
 
 
+def outcome_counts(r: Redis) -> dict[str, int]:
+    """Cumulative, all-time counters — not per-queue. Incremented at the
+    exact points ack_success/ack_failure/reap_orphaned_jobs already decide
+    an outcome, since nothing else in this system keeps a history of job
+    ids to derive these from after the fact (see ENGINEER_NOTES.md: no
+    global job index exists, on purpose).
+    """
+    keys = ("succeeded", "dead", "retried", "orphaned")
+    values = r.mget([_stats_key(k) for k in keys])
+    return {k: int(v) if v is not None else 0 for k, v in zip(keys, values)}
+
+
 def queue_stats(r: Redis, queue: str) -> dict[str, int]:
-    return {
+    stats = {
         "ready": queue_depth(r, queue),
         "delayed": delayed_depth(r, queue),
         "dlq": dlq_depth(r, queue),
     }
+    stats.update(outcome_counts(r))
+    return stats

@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DistroQueue Dashboard</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<style>
+  :root {
+    --page: #f9f9f7;
+    --surface-1: #fcfcfb;
+    --text-primary: #0b0b0b;
+    --text-secondary: #52514e;
+    --muted: #898781;
+    --gridline: #e1e0d9;
+    --border: rgba(11, 11, 11, 0.10);
+    --series-ready: #2a78d6;
+    --series-delayed: #eb6834;
+    --series-dlq: #1baf7a;
+    --status-good: #0ca30c;
+    --status-critical: #d03b3b;
+    --status-warning: #fab219;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--page);
+    color: var(--text-primary);
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 28px 20px 60px; }
+  h1 { font-size: 21px; margin: 0 0 4px; }
+  .sub { color: var(--text-secondary); font-size: 13px; margin: 0 0 24px; }
+  .card {
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 18px 20px;
+    margin-bottom: 20px;
+  }
+  .card h2 {
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: .05em;
+    color: var(--text-secondary);
+    margin: 0 0 16px;
+    font-weight: 600;
+  }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 16px; }
+  .tile .value { font-size: 30px; font-weight: 600; line-height: 1; }
+  .tile .label {
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    margin-top: 6px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; display: inline-block; }
+  .workers { display: flex; flex-wrap: wrap; gap: 10px; min-height: 20px; }
+  .worker-chip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 6px 14px;
+    font-size: 13px;
+  }
+  .worker-chip .state { color: var(--text-secondary); }
+  .empty { color: var(--text-secondary); font-size: 13px; }
+  .chart-shell { position: relative; height: 260px; }
+  .legend { display: flex; gap: 18px; font-size: 12.5px; color: var(--text-secondary); margin-top: 10px; }
+  .legend span { display: flex; align-items: center; gap: 6px; }
+  footer { font-size: 12px; color: var(--muted); margin-top: 8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>DistroQueue</h1>
+  <p class="sub">Live queue depth, worker liveness, and job outcomes — polling every 1.5s.</p>
+
+  <div class="card">
+    <h2>Job outcomes (cumulative)</h2>
+    <div class="tiles" id="tiles"></div>
+  </div>
+
+  <div class="card">
+    <h2>Queue depth</h2>
+    <div class="chart-shell"><canvas id="depthChart"></canvas></div>
+    <div class="legend">
+      <span><i class="dot" style="background:var(--series-ready)"></i>Ready</span>
+      <span><i class="dot" style="background:var(--series-delayed)"></i>Delayed (backoff)</span>
+      <span><i class="dot" style="background:var(--series-dlq)"></i>Dead-letter</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Workers</h2>
+    <div class="workers" id="workers"><span class="empty">loading…</span></div>
+  </div>
+
+  <footer>Queue: default &middot; Source: GET /stats, GET /workers</footer>
+</div>
+
+<script>
+  const MAX_POINTS = 60;
+  const depthData = { labels: [], ready: [], delayed: [], dlq: [] };
+  const seenWorkers = new Map(); // worker id -> currently alive?
+
+  const chart = new Chart(document.getElementById('depthChart').getContext('2d'), {
+    type: 'line',
+    data: {
+      labels: depthData.labels,
+      datasets: [
+        { label: 'Ready', data: depthData.ready, borderColor: '#2a78d6', backgroundColor: '#2a78d6', borderWidth: 2, pointRadius: 0, tension: 0.15 },
+        { label: 'Delayed', data: depthData.delayed, borderColor: '#eb6834', backgroundColor: '#eb6834', borderWidth: 2, pointRadius: 0, tension: 0.15 },
+        { label: 'Dead-letter', data: depthData.dlq, borderColor: '#1baf7a', backgroundColor: '#1baf7a', borderWidth: 2, pointRadius: 0, tension: 0.15 },
+      ],
+    },
+    options: {
+      animation: false,
+      responsive: true,
+      maintainAspectRatio: false,
+      interaction: { mode: 'index', intersect: false },
+      plugins: { legend: { display: false } },
+      scales: {
+        x: { grid: { color: '#e1e0d9' }, ticks: { color: '#898781', maxTicksLimit: 6 } },
+        y: { beginAtZero: true, grid: { color: '#e1e0d9' }, ticks: { color: '#898781', precision: 0 } },
+      },
+    },
+  });
+
+  function tileHtml(value, label, dotColor) {
+    return `<div class="tile">
+      <div class="value">${value}</div>
+      <div class="label"><span class="dot" style="background:${dotColor}"></span>${label}</div>
+    </div>`;
+  }
+
+  async function poll() {
+    try {
+      const [statsRes, workersRes] = await Promise.all([fetch('/stats'), fetch('/workers')]);
+      if (!statsRes.ok || !workersRes.ok) throw new Error('API not reachable');
+      const stats = await statsRes.json();
+      const workers = await workersRes.json();
+
+      depthData.labels.push(new Date().toLocaleTimeString());
+      depthData.ready.push(stats.ready);
+      depthData.delayed.push(stats.delayed);
+      depthData.dlq.push(stats.dlq);
+      if (depthData.labels.length > MAX_POINTS) {
+        depthData.labels.shift();
+        depthData.ready.shift();
+        depthData.delayed.shift();
+        depthData.dlq.shift();
+      }
+      chart.update('none');
+
+      document.getElementById('tiles').innerHTML = [
+        tileHtml(stats.succeeded, 'Succeeded', 'var(--status-good)'),
+        tileHtml(stats.retried, 'Retried', 'var(--status-warning)'),
+        tileHtml(stats.dlq, 'In DLQ now', 'var(--status-critical)'),
+        tileHtml(stats.orphaned, 'Recovered from dead workers', 'var(--series-ready)'),
+      ].join('');
+
+      const current = new Set(workers);
+      workers.forEach((w) => seenWorkers.set(w, true));
+      for (const id of seenWorkers.keys()) {
+        if (!current.has(id)) seenWorkers.set(id, false);
+      }
+
+      const chips = [...seenWorkers.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+      document.getElementById('workers').innerHTML = chips.length
+        ? chips
+            .map(
+              ([id, alive]) => `<div class="worker-chip">
+                <span class="dot" style="background:${alive ? 'var(--status-good)' : 'var(--status-critical)'}"></span>
+                ${id} <span class="state">${alive ? 'online' : 'offline'}</span>
+              </div>`
+            )
+            .join('')
+        : '<span class="empty">no workers seen yet</span>';
+    } catch (err) {
+      console.error('dashboard poll failed:', err);
+    }
+  }
+
+  poll();
+  setInterval(poll, 1500);
+</script>
+</body>
+</html>
