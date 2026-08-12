@@ -35,3 +35,18 @@ IDEMPOTENCY_TTL_SECONDS = int(os.environ.get("DISTROQUEUE_IDEMPOTENCY_TTL", str(
 # whose backoff has elapsed, and the max it promotes to the ready list per tick.
 SCHEDULER_INTERVAL_SECONDS = float(os.environ.get("DISTROQUEUE_SCHEDULER_INTERVAL", "1.0"))
 SCHEDULER_BATCH_SIZE = int(os.environ.get("DISTROQUEUE_SCHEDULER_BATCH_SIZE", "100"))
+
+# --- Phase 3: locking / heartbeats / orphan recovery ---
+
+# How long a per-job lock (and a worker's liveness key) survives without
+# renewal before it's treated as lapsed. Renewed on every HEARTBEAT_INTERVAL
+# tick, so keep a healthy margin (~3x) over the interval - a couple of
+# missed/delayed renewals (GC pause, brief network blip) shouldn't be enough
+# to trigger a false "worker is dead" verdict.
+LOCK_TTL_SECONDS = float(os.environ.get("DISTROQUEUE_LOCK_TTL", "15.0"))
+HEARTBEAT_TTL_SECONDS = float(os.environ.get("DISTROQUEUE_HEARTBEAT_TTL", "15.0"))
+HEARTBEAT_INTERVAL_SECONDS = float(os.environ.get("DISTROQUEUE_HEARTBEAT_INTERVAL", "5.0"))
+
+# How often (seconds) the reaper sweeps worker processing lists for jobs
+# whose lock has lapsed.
+REAPER_INTERVAL_SECONDS = float(os.environ.get("DISTROQUEUE_REAPER_INTERVAL", "5.0"))

@@ -16,6 +16,11 @@ Key layout (see ENGINEER_NOTES.md for the reasoning):
                                     job only leaves this list once it's been
                                     ack'd, so a dead worker's in-flight jobs
                                     are still discoverable)
+  worker:{worker_id}:heartbeat  -> liveness marker (TTL'd), renewed while the
+                                    worker process is alive - independent of
+                                    whether it currently holds any job
+  lock:job:{id}                 -> fencing token (TTL'd) for whoever currently
+                                    owns execution of this specific job
   idempotency:{key}             -> job id that first claimed this key (TTL'd)
 
 Job records are stored as a single JSON string (`SET`/`GET`) rather than a
@@ -24,17 +29,22 @@ fields since they're arbitrary nested JSON; storing the whole record as one
 JSON blob avoids that flattening layer entirely. The tradeoff is losing
 field-level atomic ops (e.g. `HINCRBY` on `attempts`) — but that atomicity
 isn't needed here: only whichever worker currently holds a job's claim ever
-mutates its record, so there's never more than one writer. The scheduler
-(see `promote_due_jobs`) is deliberately written to preserve that invariant
-too — it only ever moves opaque job ids between queue structures and never
-touches a job's JSON record.
+mutates its record, so there's never more than one legitimate writer at a
+time. "Legitimate" is doing real work in that sentence as of Phase 3: a
+worker that's stalled long enough for its lock to lapse is no longer
+legitimate even though it might still try to write, which is exactly what
+the fenced commit below exists to catch. The scheduler (`promote_due_jobs`)
+preserves the single-writer invariant a different way — it only ever moves
+opaque job ids between queue structures and never touches a job's JSON
+record at all.
 """
 
 from __future__ import annotations
 
-import random
 import logging
+import random
 import time
+import uuid
 from typing import Any
 
 from redis import Redis
@@ -61,6 +71,37 @@ end
 return due
 """
 
+# KEYS[1] = lock key, KEYS[2] = job record key, KEYS[3] = claiming worker's processing list
+# ARGV[1] = my fencing token, ARGV[2] = new job JSON, ARGV[3] = job id
+#
+# The only way a worker's ack gets committed: its token must still be the
+# one sitting at the lock key, checked and written as one atomic step so
+# there's no gap between "check" and "write" for another client to land in.
+# A plain GET-then-SET would leave exactly that gap. See ENGINEER_NOTES.md
+# for the stalled-worker scenario this closes.
+_FENCED_COMMIT_SCRIPT = """
+local current = redis.call('GET', KEYS[1])
+if current == false or current ~= ARGV[1] then
+    return 0
+end
+redis.call('SET', KEYS[2], ARGV[2])
+redis.call('LREM', KEYS[3], 0, ARGV[3])
+return 1
+"""
+
+# KEYS[1] = lock key, ARGV[1] = my fencing token, ARGV[2] = new TTL in ms
+#
+# Same shape, different purpose: only extend the lock if it's still mine.
+# Without the token check, a "SET ... XX" (extend if it exists) could
+# resurrect a claim that's since been legitimately handed to someone else.
+_RENEW_LOCK_SCRIPT = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    redis.call('PEXPIRE', KEYS[1], ARGV[2])
+    return 1
+end
+return 0
+"""
+
 
 def _job_key(job_id: str) -> str:
     return f"job:{job_id}"
@@ -80,6 +121,14 @@ def _dlq_key(queue: str) -> str:
 
 def _processing_key(worker_id: str) -> str:
     return f"worker:{worker_id}:processing"
+
+
+def _heartbeat_key(worker_id: str) -> str:
+    return f"worker:{worker_id}:heartbeat"
+
+
+def _lock_key(job_id: str) -> str:
+    return f"lock:job:{job_id}"
 
 
 def _idempotency_key(key: str) -> str:
@@ -147,16 +196,21 @@ def submit(r: Redis, job: Job) -> Job:
 
 def claim(r: Redis, queue: str, worker_id: str, timeout: int) -> Job | None:
     """Block up to `timeout` seconds for a job on `queue`, atomically
-    moving it from the ready list into this worker's processing list.
+    moving it from the ready list into this worker's processing list, and
+    acquire a fresh fencing-token lock for this specific claim episode.
 
-    The atomicity of BLMOVE is the whole safety property here: two workers
-    calling claim() concurrently can never receive the same job id, because
-    the pop-and-push happens as one indivisible Redis command. Returns None
-    on timeout (no job became available) rather than raising, since that's
-    an expected, routine outcome of polling an empty queue. Works
-    unchanged for a job re-entering the ready list after a retry backoff —
-    state is set to RUNNING unconditionally, regardless of whether it was
-    PENDING (fresh) or FAILED (retrying) beforehand.
+    The atomicity of BLMOVE is what prevents two workers from ever claiming
+    the same job id in the first place — that guarantee doesn't need a
+    lock. The lock set here exists for what happens *after* a successful
+    claim: it lets a later ack (or the reaper) tell whether this worker is
+    still the legitimate owner of the job by the time it's done, which
+    BLMOVE alone has no way to express. See ENGINEER_NOTES.md.
+
+    Returns None on timeout (no job became available) rather than raising,
+    since that's an expected, routine outcome of polling an empty queue.
+    Works unchanged for a job re-entering the ready list after a retry
+    backoff or an orphan-recovery requeue — state is set to RUNNING
+    unconditionally, regardless of what it was before.
     """
     job_id = r.blmove(
         _ready_key(queue), _processing_key(worker_id), timeout, src="RIGHT", dest="LEFT"
@@ -172,20 +226,48 @@ def claim(r: Redis, queue: str, worker_id: str, timeout: int) -> Job | None:
         r.lrem(_processing_key(worker_id), 0, job_id)
         return None
 
+    token = uuid.uuid4().hex
+    r.set(_lock_key(job_id), token, px=int(config.LOCK_TTL_SECONDS * 1000))
+
     job.state = JobState.RUNNING
     job.worker_id = worker_id
     job.attempts += 1
+    job.lock_token = token
     job.touch()
     save_job(r, job)
     return job
 
 
-def ack_success(r: Redis, job: Job, result: Any) -> None:
+def _fenced_commit(r: Redis, job: Job) -> bool:
+    """Write `job`'s current in-memory state to Redis, but only if the
+    worker recorded on it (`job.worker_id`) still holds a matching lock
+    token. Returns whether the write was accepted.
+    """
+    script = r.register_script(_FENCED_COMMIT_SCRIPT)
+    result = script(
+        keys=[_lock_key(job.id), _job_key(job.id), _processing_key(job.worker_id)],
+        args=[job.lock_token or "", job.model_dump_json(), job.id],
+    )
+    return bool(result)
+
+
+def ack_success(r: Redis, job: Job, result: Any) -> bool:
+    """Report that a claimed job succeeded. Fenced: if this worker's lock
+    on the job has since lapsed and been reassigned, the write is rejected
+    (a no-op) instead of overwriting whatever the new owner has recorded.
+    Returns whether the ack was accepted.
+    """
     job.state = JobState.SUCCEEDED
     job.result = result
     job.touch()
-    save_job(r, job)
-    r.lrem(_processing_key(job.worker_id), 0, job.id)
+    ok = _fenced_commit(r, job)
+    if not ok:
+        log.warning(
+            "job=%s stale ack_success from worker=%s rejected — lock no longer "
+            "held, job was already reassigned",
+            job.id, job.worker_id,
+        )
+    return ok
 
 
 def compute_backoff_delay(attempts: int) -> float:
@@ -201,38 +283,58 @@ def compute_backoff_delay(attempts: int) -> float:
     return random.uniform(0, cap)
 
 
-def ack_failure(r: Redis, job: Job, error: str) -> None:
-    """An attempt just failed. If attempts remain, schedule a retry with
-    full-jitter exponential backoff (state -> FAILED, parked in the delayed
-    zset until `available_at`). If attempts are exhausted, the job is
-    permanently dead (state -> DEAD, moved to the DLQ instead of vanishing).
-
-    Either way the job leaves this worker's processing list — from the
-    reaper's perspective (Phase 3), this attempt is over.
+def _resolve_failure_outcome(job: Job, error: str) -> tuple[Job, bool]:
+    """Decide what a failed attempt means for `job`: another retry, or
+    exhausted. Pure decision logic shared by the fenced worker-ack path
+    (`ack_failure`) and the unfenced reaper path (`reap_orphaned_jobs`) —
+    what differs between those two callers is *whether the write that
+    follows needs to check a lock token*, not how the outcome is decided.
+    Returns (job, moved_to_dlq).
     """
     job.last_error = error
     job.touch()
-
     if job.attempts >= job.max_attempts:
         job.state = JobState.DEAD
-        save_job(r, job)
-        r.lpush(_dlq_key(job.queue), job.id)
+        return job, True
+    delay = compute_backoff_delay(job.attempts)
+    job.state = JobState.FAILED
+    job.available_at = time.time() + delay
+    return job, False
+
+
+def ack_failure(r: Redis, job: Job, error: str) -> bool:
+    """Report that a claimed job's attempt failed. Fenced, same as
+    ack_success — a stale worker's failure report can't clobber a job
+    that's already been reassigned and possibly completed by someone else.
+
+    If attempts remain, schedules a retry with full-jitter exponential
+    backoff. If attempts are exhausted, the job moves to the DLQ instead of
+    vanishing. Returns whether the ack was accepted.
+    """
+    outcome_job, dead = _resolve_failure_outcome(job, error)
+    ok = _fenced_commit(r, outcome_job)
+    if not ok:
+        log.warning(
+            "job=%s stale ack_failure from worker=%s rejected — lock no longer "
+            "held, job was already reassigned",
+            job.id, job.worker_id,
+        )
+        return False
+
+    if dead:
+        r.lpush(_dlq_key(outcome_job.queue), outcome_job.id)
         log.warning(
             "job=%s exhausted %d/%d attempts, moved to DLQ: %s",
-            job.id, job.attempts, job.max_attempts, error,
+            outcome_job.id, outcome_job.attempts, outcome_job.max_attempts, error,
         )
     else:
-        delay = compute_backoff_delay(job.attempts)
-        job.state = JobState.FAILED
-        job.available_at = time.time() + delay
-        save_job(r, job)
-        r.zadd(_delayed_key(job.queue), {job.id: job.available_at})
+        r.zadd(_delayed_key(outcome_job.queue), {outcome_job.id: outcome_job.available_at})
         log.info(
             "job=%s attempt %d/%d failed, retrying in %.2fs: %s",
-            job.id, job.attempts, job.max_attempts, delay, error,
+            outcome_job.id, outcome_job.attempts, outcome_job.max_attempts,
+            outcome_job.available_at - time.time(), error,
         )
-
-    r.lrem(_processing_key(job.worker_id), 0, job.id)
+    return True
 
 
 def promote_due_jobs(r: Redis, queue: str, limit: int = config.SCHEDULER_BATCH_SIZE) -> list[str]:
@@ -245,6 +347,91 @@ def promote_due_jobs(r: Redis, queue: str, limit: int = config.SCHEDULER_BATCH_S
     script = r.register_script(_PROMOTE_DUE_SCRIPT)
     moved = script(keys=[_delayed_key(queue), _ready_key(queue)], args=[time.time(), limit])
     return list(moved)
+
+
+def renew_lock(r: Redis, job_id: str, token: str, ttl_seconds: float) -> bool:
+    """Extend a job's lock, but only if `token` still matches what's
+    stored — see _RENEW_LOCK_SCRIPT. Returns whether the renewal landed;
+    False means this claim has already lapsed and been taken over.
+    """
+    script = r.register_script(_RENEW_LOCK_SCRIPT)
+    result = script(keys=[_lock_key(job_id)], args=[token, int(ttl_seconds * 1000)])
+    return bool(result)
+
+
+def renew_heartbeat(r: Redis, worker_id: str, ttl_seconds: float) -> None:
+    """Mark a worker as alive for another `ttl_seconds`. Independent of any
+    job lock — a worker with nothing claimed still renews this.
+    """
+    r.set(_heartbeat_key(worker_id), time.time(), px=int(ttl_seconds * 1000))
+
+
+def is_worker_alive(r: Redis, worker_id: str) -> bool:
+    return bool(r.exists(_heartbeat_key(worker_id)))
+
+
+def active_worker_ids(r: Redis) -> list[str]:
+    """Worker ids with a currently-live heartbeat. Used for observability
+    (Phase 4's dashboard) — NOT used by the reaper, which decides orphan
+    status per-job from that job's own lock, not from worker liveness. See
+    ENGINEER_NOTES.md for why those are kept as separate signals.
+    """
+    ids = []
+    for key in r.scan_iter(match="worker:*:heartbeat"):
+        ids.append(key.split(":", 2)[1])
+    return ids
+
+
+def reap_orphaned_jobs(r: Redis) -> list[str]:
+    """Sweep every worker's processing list for jobs whose lock has
+    lapsed, and requeue them (through the same backoff-or-DLQ decision a
+    normal task failure goes through — an orphaned job still counts as a
+    used attempt, so a job that reliably kills its worker eventually lands
+    in the DLQ instead of taking down workers forever).
+
+    Not scoped to a single queue, deliberately: processing lists are keyed
+    per-worker (`worker:{id}:processing`), not per-queue, since a given
+    worker process only ever consumes one queue at a time anyway. Each
+    orphaned job gets requeued onto *its own* recorded queue
+    (`outcome_job.queue`), so this stays correct regardless of how many
+    queues are in play across the fleet of workers.
+
+    Deliberately unfenced: by the time a job gets here, its lock is
+    already gone, so there is no token left to check against — the
+    reaper's authority comes from directly observing that absence, not
+    from holding a lock itself. See ENGINEER_NOTES.md for the one race
+    this doesn't close, and why.
+    """
+    reaped: list[str] = []
+    for processing_key in r.scan_iter(match="worker:*:processing"):
+        for job_id in r.lrange(processing_key, 0, -1):
+            if r.exists(_lock_key(job_id)):
+                continue  # still actively renewed — not orphaned
+
+            job = load_job(r, job_id)
+            r.lrem(processing_key, 0, job_id)
+            if job is None or job.state != JobState.RUNNING:
+                continue  # already resolved by someone else; just tidy up
+
+            outcome_job, dead = _resolve_failure_outcome(
+                job, f"worker '{job.worker_id}' went silent (lock lapsed) — job orphaned"
+            )
+            save_job(r, outcome_job)
+            if dead:
+                r.lpush(_dlq_key(outcome_job.queue), outcome_job.id)
+                log.warning(
+                    "job=%s orphaned by worker=%s, exhausted %d/%d attempts, moved to DLQ",
+                    job_id, job.worker_id, outcome_job.attempts, outcome_job.max_attempts,
+                )
+            else:
+                r.zadd(_delayed_key(outcome_job.queue), {outcome_job.id: outcome_job.available_at})
+                log.warning(
+                    "job=%s orphaned by worker=%s (attempt %d/%d), rescheduled in %.2fs",
+                    job_id, job.worker_id, outcome_job.attempts, outcome_job.max_attempts,
+                    outcome_job.available_at - time.time(),
+                )
+            reaped.append(job_id)
+    return reaped
 
 
 def queue_depth(r: Redis, queue: str) -> int:

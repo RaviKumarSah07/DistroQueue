@@ -70,3 +70,8 @@ def get_job(job_id: str) -> Job:
 @app.get("/stats")
 def stats(queue: str = config.DEFAULT_QUEUE) -> dict[str, int]:
     return broker.queue_stats(_redis, queue)
+
+
+@app.get("/workers")
+def workers() -> list[str]:
+    return broker.active_worker_ids(_redis)
