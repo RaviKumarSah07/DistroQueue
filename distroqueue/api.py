@@ -55,8 +55,8 @@ def submit_job(payload: SubmitJobRequest) -> SubmitJobResponse:
         max_attempts=payload.max_attempts,
         idempotency_key=payload.idempotency_key,
     )
-    broker.enqueue(_redis, job)
-    return SubmitJobResponse(id=job.id, state=job.state.value)
+    stored = broker.submit(_redis, job)
+    return SubmitJobResponse(id=stored.id, state=stored.state.value)
 
 
 @app.get("/jobs/{job_id}", response_model=Job)
@@ -65,3 +65,8 @@ def get_job(job_id: str) -> Job:
     if job is None:
         raise HTTPException(status_code=404, detail="job not found")
     return job
+
+
+@app.get("/stats")
+def stats(queue: str = config.DEFAULT_QUEUE) -> dict[str, int]:
+    return broker.queue_stats(_redis, queue)

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import random
 import threading
+import time
 
-from distroqueue import broker
+from distroqueue import broker, config
 from distroqueue.models import Job, JobState
 
 
@@ -50,17 +52,108 @@ def test_ack_success_updates_state_and_clears_processing(r):
     assert r.llen("worker:worker-1:processing") == 0
 
 
-def test_ack_failure_updates_state_and_clears_processing(r):
-    job = Job(task_name="add", args=[1, 2])
+def test_ack_failure_with_attempts_remaining_schedules_retry(r):
+    job = Job(task_name="add", args=[1, 2], max_attempts=3)
     broker.enqueue(r, job)
-    claimed = broker.claim(r, job.queue, "worker-1", timeout=1)
+    claimed = broker.claim(r, job.queue, "worker-1", timeout=1)  # attempts -> 1
 
     broker.ack_failure(r, claimed, "boom")
 
     stored = broker.load_job(r, job.id)
     assert stored.state == JobState.FAILED
     assert stored.last_error == "boom"
+    assert stored.available_at > time.time()  # scheduled in the future
     assert r.llen("worker:worker-1:processing") == 0
+    # not claimable yet: it's parked in the delayed set, not the ready list
+    assert r.zscore(f"queue:{job.queue}:delayed", job.id) == stored.available_at
+    assert broker.queue_depth(r, job.queue) == 0
+    assert broker.dlq_depth(r, job.queue) == 0
+
+
+def test_ack_failure_exhausting_attempts_goes_to_dlq(r):
+    job = Job(task_name="add", args=[1, 2], max_attempts=1)
+    broker.enqueue(r, job)
+    claimed = broker.claim(r, job.queue, "worker-1", timeout=1)  # attempts -> 1 == max
+
+    broker.ack_failure(r, claimed, "fatal")
+
+    stored = broker.load_job(r, job.id)
+    assert stored.state == JobState.DEAD
+    assert stored.last_error == "fatal"
+    assert broker.dlq_depth(r, job.queue) == 1
+    assert broker.delayed_depth(r, job.queue) == 0
+    assert r.llen("worker:worker-1:processing") == 0
+
+
+def test_promote_due_jobs_moves_elapsed_retries_to_ready(r):
+    job = Job(task_name="add", args=[1, 2], max_attempts=3)
+    broker.enqueue(r, job)
+    claimed = broker.claim(r, job.queue, "worker-1", timeout=1)
+    broker.ack_failure(r, claimed, "boom")
+    assert broker.queue_depth(r, job.queue) == 0
+
+    # Backdate the schedule so it reads as already due, instead of sleeping
+    # in a test for real wall-clock time to pass.
+    r.zadd(f"queue:{job.queue}:delayed", {job.id: time.time() - 1})
+
+    moved = broker.promote_due_jobs(r, job.queue, limit=10)
+
+    assert moved == [job.id]
+    assert broker.delayed_depth(r, job.queue) == 0
+    assert broker.queue_depth(r, job.queue) == 1
+
+    # and it's claimable again, same as any ready job
+    reclaimed = broker.claim(r, job.queue, "worker-2", timeout=1)
+    assert reclaimed is not None
+    assert reclaimed.id == job.id
+    assert reclaimed.attempts == 2
+
+
+def test_promote_due_jobs_leaves_not_yet_due_jobs_alone(r):
+    job = Job(task_name="add", args=[1, 2])
+    broker.enqueue(r, job)
+    claimed = broker.claim(r, job.queue, "worker-1", timeout=1)
+    broker.ack_failure(r, claimed, "boom")  # scheduled well into the future
+
+    moved = broker.promote_due_jobs(r, job.queue, limit=10)
+
+    assert moved == []
+    assert broker.delayed_depth(r, job.queue) == 1
+    assert broker.queue_depth(r, job.queue) == 0
+
+
+def test_compute_backoff_delay_grows_with_attempts_and_stays_bounded(r):
+    random.seed(0)
+    small = max(broker.compute_backoff_delay(1) for _ in range(200))
+    large = max(broker.compute_backoff_delay(6) for _ in range(200))
+
+    assert 0 <= small <= config.RETRY_BASE_DELAY_SECONDS
+    assert small < large <= config.RETRY_MAX_DELAY_SECONDS
+
+
+def test_submit_without_idempotency_key_always_creates_a_new_job(r):
+    job_a = broker.submit(r, Job(task_name="add", args=[1, 1]))
+    job_b = broker.submit(r, Job(task_name="add", args=[1, 1]))
+
+    assert job_a.id != job_b.id
+    assert broker.queue_depth(r, "default") == 2
+
+
+def test_submit_with_same_idempotency_key_dedupes(r):
+    first = broker.submit(r, Job(task_name="add", args=[1, 1], idempotency_key="req-1"))
+    second = broker.submit(r, Job(task_name="add", args=[1, 1], idempotency_key="req-1"))
+
+    assert first.id == second.id
+    # only one job ever made it onto the ready list
+    assert broker.queue_depth(r, "default") == 1
+
+
+def test_submit_with_different_idempotency_keys_does_not_dedupe(r):
+    first = broker.submit(r, Job(task_name="add", args=[1, 1], idempotency_key="req-1"))
+    second = broker.submit(r, Job(task_name="add", args=[1, 1], idempotency_key="req-2"))
+
+    assert first.id != second.id
+    assert broker.queue_depth(r, "default") == 2
 
 
 def test_concurrent_claims_have_no_overlap(r):
