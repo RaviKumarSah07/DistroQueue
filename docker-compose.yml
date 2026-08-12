@@ -1,0 +1,21 @@
+services:
+  redis:
+    image: redis:7-alpine
+    # AOF with per-second fsync bounds the crash-loss window to ~1s instead
+    # of "however long since the last RDB snapshot." See ENGINEER_NOTES.md
+    # for why this matters for a job queue specifically.
+    command: redis-server --appendonly yes --appendfsync everysec
+    ports:
+      # Host port 6391, not the default 6379 — this machine already has
+      # other projects' Redis containers bound to 6379/6380/6389/6390.
+      - "6391:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+volumes:
+  redis-data:
